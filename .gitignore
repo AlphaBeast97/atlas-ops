@@ -1,0 +1,29 @@
+# Supplied course material is a local reference, not a project deliverable.
+/Lec Material/
+
+# Local credentials and environment files.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local dependencies and build output.
+node_modules/
+**/node_modules/
+.venv/
+**/.venv/
+atlas-lab/.uv/
+atlas-lab/collections/
+__pycache__/
+*.py[cod]
+**/dist/
+**/build/
+
+# Machine-local Kubernetes state and transient diagnostics.
+.atlas-lab/
+**/reports/raw/
+*.log
+
+# Generated backup archives can duplicate project contents or contain local data.
+atlas-lab/backups/
