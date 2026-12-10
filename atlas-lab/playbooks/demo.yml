@@ -1,0 +1,333 @@
+---
+- name: Deploy and verify the Atlas demo service
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../config/cluster.yml
+
+  tasks:
+    - name: Read the profile ownership marker
+      ansible.builtin.slurp:
+        src: "{{ playbook_dir }}/../.atlas-lab/profile-owned"
+      register: ownership_marker
+
+    - name: Verify the lab owns the target profile
+      ansible.builtin.assert:
+        that:
+          - ownership_marker.content | b64decode | trim == lab_profile
+        fail_msg: "Run ./lab.sh setup and approve creation before deploying the demo."
+
+    - name: Verify the Minikube profile is running
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - status
+          - --profile
+          - "{{ lab_profile }}"
+      changed_when: false
+
+    - name: Inspect the target namespace
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Namespace
+        name: atlas-demo
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+      register: demo_namespace
+
+    - name: Refuse to modify a namespace not managed by this lab
+      ansible.builtin.assert:
+        that:
+          - >-
+            demo_namespace.resources | length == 0
+            or (demo_namespace.resources[0].metadata.labels | default({})).get('app.kubernetes.io/managed-by', '')
+            == 'atlas-lab'
+        fail_msg: "Namespace atlas-demo already exists but is not marked as managed by this lab."
+
+    - name: Ensure the managed demo namespace exists
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: atlas-demo
+            labels:
+              app.kubernetes.io/part-of: atlas-lab
+              app.kubernetes.io/managed-by: atlas-lab
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+
+    - name: Apply shared Nginx server configuration
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: atlas-demo-nginx
+            namespace: atlas-demo
+            labels:
+              app.kubernetes.io/name: atlas-demo
+              app.kubernetes.io/part-of: atlas-lab
+              app.kubernetes.io/managed-by: atlas-lab
+          data:
+            default.conf: "{{ lookup('ansible.builtin.file', playbook_dir + '/../sites/nginx.conf') }}"
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+
+    - name: Apply Hearthside website content
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: atlas-demo-assets
+            namespace: atlas-demo
+            labels:
+              app.kubernetes.io/name: atlas-demo
+              app.kubernetes.io/part-of: atlas-lab
+              app.kubernetes.io/managed-by: atlas-lab
+          data:
+            index.html: "{{ lookup('ansible.builtin.file', playbook_dir + '/../sites/hearthside/index.html') }}"
+            site.css: "{{ lookup('ansible.builtin.file', playbook_dir + '/../sites/hearthside/site.css') }}"
+            site.js: "{{ lookup('ansible.builtin.file', playbook_dir + '/../sites/hearthside/site.js') }}"
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+
+    - name: Apply Ridgeline website content
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: atlas-demo-b-assets
+            namespace: atlas-demo
+            labels:
+              app.kubernetes.io/name: atlas-demo-b
+              app.kubernetes.io/part-of: atlas-lab
+              app.kubernetes.io/managed-by: atlas-lab
+          data:
+            index.html: "{{ lookup('ansible.builtin.file', playbook_dir + '/../sites/ridgeline/index.html') }}"
+            site.css: "{{ lookup('ansible.builtin.file', playbook_dir + '/../sites/ridgeline/site.css') }}"
+            site.js: "{{ lookup('ansible.builtin.file', playbook_dir + '/../sites/ridgeline/site.js') }}"
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+
+    - name: Remove legacy single-file mounts from the original demo deployment
+      kubernetes.core.k8s:
+        state: patched
+        merge_type:
+          - strategic-merge
+        definition:
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: atlas-demo
+            namespace: atlas-demo
+          spec:
+            template:
+              spec:
+                containers:
+                  - name: nginx
+                    volumeMounts:
+                      - name: nginx-config
+                        mountPath: /etc/nginx/conf.d/default.conf
+                        $patch: delete
+                      - name: nginx-config
+                        mountPath: /usr/share/nginx/html/index.html
+                        $patch: delete
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+
+    - name: Explain first-time image pull
+      ansible.builtin.debug:
+        msg: "Kubernetes may pull the nginx image for both websites. Deployment readiness is polled every 10 seconds."
+
+    - name: Apply the demo namespace, workload, service, and disruption budget
+      kubernetes.core.k8s:
+        state: present
+        src: "{{ playbook_dir }}/../k8s/demo.yml"
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+
+    - name: Wait for the Hearthside deployment to become available
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - --profile
+          - "{{ lab_profile }}"
+          - kubectl
+          - --
+          - rollout
+          - status
+          - deployment/atlas-demo
+          - --namespace=atlas-demo
+          - --timeout=180s
+      changed_when: false
+      async: 900
+      poll: 10
+
+    - name: Wait for the Ridgeline deployment to become available
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - --profile
+          - "{{ lab_profile }}"
+          - kubectl
+          - --
+          - rollout
+          - status
+          - deployment/atlas-demo-b
+          - --namespace=atlas-demo
+          - --timeout=180s
+      changed_when: false
+      async: 900
+      poll: 10
+
+    - name: Read Hearthside pods
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Pod
+        namespace: atlas-demo
+        label_selectors:
+          - app.kubernetes.io/name=atlas-demo
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+      register: hearthside_pods
+
+    - name: Read Ridgeline pods
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Pod
+        namespace: atlas-demo
+        label_selectors:
+          - app.kubernetes.io/name=atlas-demo-b
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+      register: ridgeline_pods
+
+    - name: Read Site A nodes
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Node
+        label_selectors:
+          - lab.atlas/site=site-a
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+      register: site_a_nodes
+
+    - name: Read Site B nodes
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Node
+        label_selectors:
+          - lab.atlas/site=site-b
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+      register: site_b_nodes
+
+    - name: Verify both websites have one ready replica at each site
+      ansible.builtin.assert:
+        that:
+          - hearthside_pods.resources | length == 2
+          - hearthside_pods.resources | selectattr('status.phase', 'equalto', 'Running') | list | length == 2
+          - ridgeline_pods.resources | length == 2
+          - ridgeline_pods.resources | selectattr('status.phase', 'equalto', 'Running') | list | length == 2
+          - >-
+            hearthside_pods.resources
+            | selectattr('spec.nodeName', 'in', site_a_nodes.resources | map(attribute='metadata.name') | list)
+            | list | length == 1
+          - >-
+            hearthside_pods.resources
+            | selectattr('spec.nodeName', 'in', site_b_nodes.resources | map(attribute='metadata.name') | list)
+            | list | length == 1
+          - >-
+            ridgeline_pods.resources
+            | selectattr('spec.nodeName', 'in', site_a_nodes.resources | map(attribute='metadata.name') | list)
+            | list | length == 1
+          - >-
+            ridgeline_pods.resources
+            | selectattr('spec.nodeName', 'in', site_b_nodes.resources | map(attribute='metadata.name') | list)
+            | list | length == 1
+        fail_msg: "Expected both sites' two replicas to be Ready, one replica of each website on each site."
+
+    - name: Find the Hearthside Service URL
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - --profile
+          - "{{ lab_profile }}"
+          - service
+          - atlas-demo
+          - --namespace=atlas-demo
+          - --url
+      register: demo_service_url
+      changed_when: false
+
+    - name: Find the Ridgeline Service URL
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - --profile
+          - "{{ lab_profile }}"
+          - service
+          - atlas-demo-b
+          - --namespace=atlas-demo
+          - --url
+      register: ridgeline_service_url
+      changed_when: false
+
+    - name: Verify Hearthside responds from the host
+      ansible.builtin.uri:
+        url: "{{ demo_service_url.stdout_lines[0] }}"
+        return_content: true
+        status_code: 200
+        timeout: 10
+      register: demo_service_response
+
+    - name: Verify Hearthside health endpoint from the host
+      ansible.builtin.uri:
+        url: "{{ demo_service_url.stdout_lines[0] }}/healthz"
+        return_content: true
+        status_code: 200
+        timeout: 10
+      register: hearthside_health_response
+
+    - name: Verify Ridgeline responds from the host
+      ansible.builtin.uri:
+        url: "{{ ridgeline_service_url.stdout_lines[0] }}"
+        return_content: true
+        status_code: 200
+        timeout: 10
+      register: ridgeline_service_response
+
+    - name: Verify Ridgeline health endpoint from the host
+      ansible.builtin.uri:
+        url: "{{ ridgeline_service_url.stdout_lines[0] }}/healthz"
+        return_content: true
+        status_code: 200
+        timeout: 10
+      register: ridgeline_health_response
+
+    - name: Verify both distinct website pages were returned
+      ansible.builtin.assert:
+        that:
+          - "'HEARTHSIDE' in demo_service_response.content"
+          - "'RIDGELINE' in ridgeline_service_response.content"
+          - hearthside_health_response.content | trim == 'ok'
+          - ridgeline_health_response.content | trim == 'ok'
+        fail_msg: "One or both demo Services returned the wrong website."
+
+    - name: Print both verified website endpoints and pod placement
+      ansible.builtin.debug:
+        msg:
+          - "Hearthside Coffee: {{ demo_service_url.stdout_lines[0] }}"
+          - "Ridgeline Supply: {{ ridgeline_service_url.stdout_lines[0] }}"
+          - "Hearthside pods: {{ hearthside_pods.resources | map(attribute='metadata.name') | list }}"
+          - "Ridgeline pods: {{ ridgeline_pods.resources | map(attribute='metadata.name') | list }}"
+          - "Site A nodes: {{ site_a_nodes.resources | map(attribute='metadata.name') | list }}"
+          - "Site B nodes: {{ site_b_nodes.resources | map(attribute='metadata.name') | list }}"
