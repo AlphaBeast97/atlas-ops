@@ -1,0 +1,8 @@
+---
+lab_profile: atlas-lab
+kubernetes_version: v1.35.1
+node_count: 3
+node_memory_mb: 1800
+node_cpus: 2
+site_label: lab.atlas/site
+kubeconfig_path: "{{ lookup('env', 'HOME') }}/.kube/config"

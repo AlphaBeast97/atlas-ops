@@ -1,0 +1,262 @@
+---
+- name: Create and configure the local Atlas Kubernetes cluster
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../config/cluster.yml
+
+  tasks:
+    - name: Read the setup approval marker
+      ansible.builtin.slurp:
+        src: "{{ playbook_dir }}/../.atlas-lab/profile-owned"
+      register: ownership_marker
+
+    - name: Verify setup was approved for this profile
+      ansible.builtin.assert:
+        that:
+          - ownership_marker.content | b64decode | trim == lab_profile
+        fail_msg: "Run ./lab.sh setup and approve creation before invoking this playbook."
+
+    - name: Read Minikube profile inventory
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - profile
+          - list
+          - --output=json
+      register: minikube_profile_list
+      changed_when: false
+      failed_when: false
+
+    - name: Parse Minikube profile inventory
+      ansible.builtin.set_fact:
+        minikube_profiles: >-
+          {{
+            (minikube_profile_list.stdout | from_json).valid | default([])
+            +
+            (minikube_profile_list.stdout | from_json).invalid | default([])
+          }}
+        invalid_minikube_profiles: >-
+          {{
+            (minikube_profile_list.stdout | from_json).invalid | default([])
+          }}
+      changed_when: false
+
+    - name: Refuse to alter a profile not owned by this lab
+      ansible.builtin.assert:
+        that:
+          - >-
+            lab_profile not in
+            (minikube_profiles | map(attribute='Name') | list)
+            or ownership_marker.content | b64decode | trim == lab_profile
+        fail_msg: "The Minikube profile exists but is not owned by this lab."
+
+    - name: Remove incomplete metadata for this lab-owned profile
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - delete
+          - --profile
+          - "{{ lab_profile }}"
+      when: lab_profile in (invalid_minikube_profiles | map(attribute='Name') | list)
+
+    - name: Check whether the owned profile is running
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - status
+          - --profile
+          - "{{ lab_profile }}"
+          - --output=json
+      register: cluster_status
+      changed_when: false
+      failed_when: false
+
+    - name: Explain cluster startup progress
+      ansible.builtin.debug:
+        msg: "Minikube may download Kubernetes and container images. Ansible will report progress every 10 seconds."
+      when: cluster_status.rc != 0
+
+    - name: Create or start the Minikube profile
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - start
+          - --profile
+          - "{{ lab_profile }}"
+          - --driver=docker
+          - "--nodes={{ node_count }}"
+          - "--memory={{ node_memory_mb }}"
+          - "--cpus={{ node_cpus }}"
+          - "--kubernetes-version={{ kubernetes_version }}"
+      when: cluster_status.rc != 0
+      async: 3600
+      poll: 10
+      register: minikube_start
+
+    - name: Wait for all cluster nodes to become Ready
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - --profile
+          - "{{ lab_profile }}"
+          - kubectl
+          - --
+          - wait
+          - --for=condition=Ready
+          - nodes
+          - --all
+          - --timeout=180s
+      changed_when: false
+      async: 900
+      poll: 10
+
+    - name: Read cluster nodes
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Node
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+      register: cluster_nodes
+
+    - name: Read control-plane nodes
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Node
+        label_selectors:
+          - node-role.kubernetes.io/control-plane
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+      register: control_plane_nodes
+
+    - name: Verify the expected node topology
+      ansible.builtin.assert:
+        that:
+          - control_plane_nodes.resources | length == 1
+          - cluster_nodes.resources | length == node_count
+        fail_msg: "Expected one control plane and two workers in the three-node profile."
+
+    - name: Record the control-plane node name
+      ansible.builtin.set_fact:
+        control_plane_name: "{{ control_plane_nodes.resources[0].metadata.name }}"
+      changed_when: false
+
+    - name: Record the worker node names
+      ansible.builtin.set_fact:
+        worker_names: >-
+          {{
+            cluster_nodes.resources
+            | rejectattr('metadata.name', 'equalto', control_plane_name)
+          | sort(attribute='metadata.name')
+            | map(attribute='metadata.name')
+            | list
+          }}
+      changed_when: false
+
+    - name: Verify two worker nodes were found
+      ansible.builtin.assert:
+        that:
+          - worker_names | length == 2
+        fail_msg: "Expected exactly two worker nodes."
+
+    - name: Inspect Docker resource limits for each Minikube node
+      ansible.builtin.command:
+        argv:
+          - docker
+          - inspect
+          - "--format={% raw %}{{.HostConfig.NanoCpus}}:{{.HostConfig.Memory}}{% endraw %}"
+          - "{{ item.metadata.name }}"
+      loop: "{{ cluster_nodes.resources }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+      register: docker_node_inspections
+      changed_when: false
+
+    - name: Apply configured CPU and memory limits to each Minikube node
+      ansible.builtin.command:
+        argv:
+          - docker
+          - update
+          - "--cpus={{ node_cpus }}"
+          - "--memory={{ (node_memory_mb | int) * 1024 * 1024 }}"
+          - "{{ item.item.metadata.name }}"
+      loop: "{{ docker_node_inspections.results }}"
+      loop_control:
+        label: "{{ item.item.metadata.name }}"
+      when: >-
+        (item.stdout.split(':')[0] | int)
+        != ((node_cpus | int) * 1000000000)
+        or
+        (item.stdout.split(':')[1] | int)
+        != ((node_memory_mb | int) * 1024 * 1024)
+
+    - name: Verify configured CPU and memory limits on each Minikube node
+      ansible.builtin.command:
+        argv:
+          - docker
+          - inspect
+          - "--format={% raw %}{{.HostConfig.NanoCpus}}:{{.HostConfig.Memory}}{% endraw %}"
+          - "{{ item.metadata.name }}"
+      loop: "{{ cluster_nodes.resources }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+      register: verified_docker_node_limits
+      changed_when: false
+
+    - name: Assert each Minikube node has the configured resource limits
+      ansible.builtin.assert:
+        that:
+          - >-
+            (item.stdout.split(':')[0] | int)
+            == ((node_cpus | int) * 1000000000)
+          - >-
+            (item.stdout.split(':')[1] | int)
+            == ((node_memory_mb | int) * 1024 * 1024)
+        fail_msg: "Docker resource limits were not applied to {{ item.item.metadata.name }}."
+      loop: "{{ verified_docker_node_limits.results }}"
+      loop_control:
+        label: "{{ item.item.metadata.name }}"
+
+    - name: Label the Site A worker
+      kubernetes.core.k8s:
+        state: patched
+        api_version: v1
+        kind: Node
+        name: "{{ worker_names[0] }}"
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+        definition:
+          metadata:
+            labels: "{{ {site_label: 'site-a'} }}"
+
+    - name: Label the Site B worker
+      kubernetes.core.k8s:
+        state: patched
+        api_version: v1
+        kind: Node
+        name: "{{ worker_names[1] }}"
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+        definition:
+          metadata:
+            labels: "{{ {site_label: 'site-b'} }}"
+
+    - name: Show the verified node layout
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - --profile
+          - "{{ lab_profile }}"
+          - kubectl
+          - --
+          - get
+          - nodes
+          - -L
+          - "{{ site_label }}"
+      register: labeled_nodes
+      changed_when: false
+
+    - name: Print the node layout
+      ansible.builtin.debug:
+        var: labeled_nodes.stdout_lines

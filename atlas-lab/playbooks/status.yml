@@ -1,0 +1,67 @@
+---
+- name: Inspect the lab-owned Kubernetes cluster
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../config/cluster.yml
+
+  tasks:
+    - name: Read the profile ownership marker
+      ansible.builtin.slurp:
+        src: "{{ playbook_dir }}/../.atlas-lab/profile-owned"
+      register: ownership_marker
+
+    - name: Verify the profile is owned by this lab
+      ansible.builtin.assert:
+        that:
+          - ownership_marker.content | b64decode | trim == lab_profile
+        fail_msg: "Refusing to inspect a profile not owned by this lab."
+
+    - name: Show Minikube status
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - status
+          - --profile
+          - "{{ lab_profile }}"
+      register: minikube_status
+      changed_when: false
+
+    - name: Show labeled nodes
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - --profile
+          - "{{ lab_profile }}"
+          - kubectl
+          - --
+          - get
+          - nodes
+          - -L
+          - "{{ site_label }}"
+      register: node_status
+      changed_when: false
+
+    - name: Show pods across namespaces
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - --profile
+          - "{{ lab_profile }}"
+          - kubectl
+          - --
+          - get
+          - pods
+          - --all-namespaces
+          - -o
+          - wide
+      register: pod_status
+      changed_when: false
+
+    - name: Print cluster status
+      ansible.builtin.debug:
+        msg:
+          - "{{ minikube_status.stdout_lines }}"
+          - "{{ node_status.stdout_lines }}"
+          - "{{ pod_status.stdout_lines }}"

@@ -1,0 +1,55 @@
+---
+- name: Delete the lab-owned Minikube profile
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../config/cluster.yml
+
+  tasks:
+    - name: Require interactive teardown approval from the wrapper
+      ansible.builtin.assert:
+        that:
+          - atlas_confirm_teardown | default(false) | bool
+        fail_msg: "Use ./lab.sh teardown and confirm the prompt before deleting the profile."
+
+    - name: Read the profile ownership marker
+      ansible.builtin.slurp:
+        src: "{{ playbook_dir }}/../.atlas-lab/profile-owned"
+      register: ownership_marker
+
+    - name: Verify the profile is owned by this lab
+      ansible.builtin.assert:
+        that:
+          - ownership_marker.content | b64decode | trim == lab_profile
+        fail_msg: "Refusing to delete a profile not owned by this lab."
+
+    - name: Read Minikube profile inventory
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - profile
+          - list
+          - --output=json
+      register: minikube_profile_list
+      changed_when: false
+      failed_when: false
+
+    - name: Parse Minikube profile inventory
+      ansible.builtin.set_fact:
+        minikube_profiles: >-
+          {{
+            (minikube_profile_list.stdout | from_json).valid | default([])
+            +
+            (minikube_profile_list.stdout | from_json).invalid | default([])
+          }}
+      changed_when: false
+
+    - name: Delete only the lab-owned profile
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - delete
+          - --profile
+          - "{{ lab_profile }}"
+      when: lab_profile in (minikube_profiles | map(attribute='Name') | list)
