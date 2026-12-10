@@ -1,0 +1,282 @@
+---
+- name: Deploy and verify the Atlas infrastructure dashboard
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../config/cluster.yml
+
+  tasks:
+    - name: Read the profile ownership marker
+      ansible.builtin.slurp:
+        src: "{{ playbook_dir }}/../.atlas-lab/profile-owned"
+      register: ownership_marker
+
+    - name: Verify the lab owns the target profile
+      ansible.builtin.assert:
+        that:
+          - ownership_marker.content | b64decode | trim == lab_profile
+        fail_msg: "Run ./lab.sh setup and approve creation before deploying the dashboard."
+
+    - name: Verify the Minikube profile is running
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - status
+          - --profile
+          - "{{ lab_profile }}"
+      changed_when: false
+
+    - name: Inspect the dashboard namespace
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Namespace
+        name: atlas-dashboard
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+      register: dashboard_namespace
+
+    - name: Refuse to modify a namespace not managed by this lab
+      ansible.builtin.assert:
+        that:
+          - >-
+            dashboard_namespace.resources | length == 0
+            or (dashboard_namespace.resources[0].metadata.labels | default({})).get('app.kubernetes.io/managed-by', '')
+            == 'atlas-lab'
+        fail_msg: "Namespace atlas-dashboard already exists but is not marked as managed by this lab."
+
+    - name: Inspect the dashboard ClusterRole
+      kubernetes.core.k8s_info:
+        api_version: rbac.authorization.k8s.io/v1
+        kind: ClusterRole
+        name: atlas-dashboard-reader
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+      register: dashboard_cluster_role
+
+    - name: Inspect the dashboard ClusterRoleBinding
+      kubernetes.core.k8s_info:
+        api_version: rbac.authorization.k8s.io/v1
+        kind: ClusterRoleBinding
+        name: atlas-dashboard-reader
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+      register: dashboard_cluster_role_binding
+
+    - name: Refuse to modify cluster RBAC not managed by this lab
+      ansible.builtin.assert:
+        that:
+          - >-
+            dashboard_cluster_role.resources | length == 0
+            or (dashboard_cluster_role.resources[0].metadata.labels | default({})).get('app.kubernetes.io/managed-by', '')
+            == 'atlas-lab'
+          - >-
+            dashboard_cluster_role_binding.resources | length == 0
+            or (dashboard_cluster_role_binding.resources[0].metadata.labels | default({})).get('app.kubernetes.io/managed-by', '')
+            == 'atlas-lab'
+        fail_msg: "Dashboard ClusterRole or ClusterRoleBinding exists but is not marked as managed by this lab."
+
+    - name: Read Minikube addon state
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - --profile
+          - "{{ lab_profile }}"
+          - addons
+          - list
+          - --output=json
+      register: minikube_addons
+      changed_when: false
+
+    - name: Enable metrics-server when it is disabled
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - --profile
+          - "{{ lab_profile }}"
+          - addons
+          - enable
+          - metrics-server
+      when: (minikube_addons.stdout | from_json)['metrics-server'].Status != 'enabled'
+      register: metrics_server_enable
+
+    - name: Wait for metrics-server rollout
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - --profile
+          - "{{ lab_profile }}"
+          - kubectl
+          - --
+          - rollout
+          - status
+          - deployment/metrics-server
+          - --namespace=kube-system
+          - --timeout=180s
+      changed_when: false
+      failed_when: false
+      async: 900
+      poll: 10
+      register: metrics_server_rollout
+
+    - name: Report metrics-server readiness
+      ansible.builtin.debug:
+        msg: >-
+          Metrics-server did not become ready during the wait. The dashboard will still load
+          cluster state and will mark resource metrics unavailable.
+          Rollout output: {{ metrics_server_rollout.stderr | default(metrics_server_rollout.stdout, true) | default('No details were returned.', true) }}
+      when: metrics_server_rollout.rc != 0
+
+    - name: Apply dashboard namespace, RBAC, API, and UI resources
+      kubernetes.core.k8s:
+        state: present
+        template: "{{ playbook_dir }}/../k8s/dashboard.yml.j2"
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+
+    - name: Wait for the dashboard API
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - --profile
+          - "{{ lab_profile }}"
+          - kubectl
+          - --
+          - rollout
+          - status
+          - deployment/atlas-dashboard-api
+          - --namespace=atlas-dashboard
+          - --timeout=180s
+      changed_when: false
+      async: 900
+      poll: 10
+
+    - name: Wait for the dashboard UI
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - --profile
+          - "{{ lab_profile }}"
+          - kubectl
+          - --
+          - rollout
+          - status
+          - deployment/atlas-dashboard-ui
+          - --namespace=atlas-dashboard
+          - --timeout=180s
+      changed_when: false
+      async: 900
+      poll: 10
+
+    - name: Read dashboard API pods
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Pod
+        namespace: atlas-dashboard
+        label_selectors:
+          - app.kubernetes.io/name=atlas-dashboard-api
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+      register: dashboard_api_pods
+
+    - name: Read dashboard UI pods
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Pod
+        namespace: atlas-dashboard
+        label_selectors:
+          - app.kubernetes.io/name=atlas-dashboard-ui
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+      register: dashboard_ui_pods
+
+    - name: Read control-plane nodes
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Node
+        label_selectors:
+          - node-role.kubernetes.io/control-plane
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ lab_profile }}"
+      register: control_plane_nodes
+
+    - name: Verify exactly one control-plane node exists
+      ansible.builtin.assert:
+        that:
+          - control_plane_nodes.resources | length == 1
+        fail_msg: "Expected exactly one control-plane node for the dashboard replicas."
+
+    - name: Verify the UI and API replicas run on the control-plane node
+      ansible.builtin.assert:
+        that:
+          - dashboard_api_pods.resources | length == 2
+          - dashboard_api_pods.resources | selectattr('status.phase', 'equalto', 'Running') | list | length == 2
+          - >-
+            dashboard_api_pods.resources
+            | selectattr('spec.nodeName', 'in', control_plane_nodes.resources | map(attribute='metadata.name') | list)
+            | list | length == 2
+          - dashboard_ui_pods.resources | length == 2
+          - dashboard_ui_pods.resources | selectattr('status.phase', 'equalto', 'Running') | list | length == 2
+          - >-
+            dashboard_ui_pods.resources
+            | selectattr('spec.nodeName', 'in', control_plane_nodes.resources | map(attribute='metadata.name') | list)
+            | list | length == 2
+        fail_msg: "Expected both running UI and API replicas on the control-plane node."
+
+    - name: Find the dashboard Service URL
+      ansible.builtin.command:
+        argv:
+          - minikube
+          - --profile
+          - "{{ lab_profile }}"
+          - service
+          - atlas-dashboard-ui
+          - --namespace=atlas-dashboard
+          - --url
+      register: dashboard_service_url
+      changed_when: false
+
+    - name: Verify the dashboard page responds from the host
+      ansible.builtin.uri:
+        url: "{{ dashboard_service_url.stdout_lines[0] }}"
+        return_content: true
+        status_code: 200
+        timeout: 10
+      register: dashboard_page
+
+    - name: Verify the proxied read-only API responds from the host
+      ansible.builtin.uri:
+        url: "{{ dashboard_service_url.stdout_lines[0] }}/api/overview"
+        return_content: true
+        status_code: 200
+        timeout: 15
+      register: dashboard_api_response
+
+    - name: Verify the dashboard receives live cluster data
+      ansible.builtin.assert:
+        that:
+          - "'Atlas Ops | Infrastructure Overview' in dashboard_page.content"
+          - dashboard_api_response.json.nodes | length == 3
+          - dashboard_api_response.json.summary.readyNodes == 3
+          - dashboard_api_response.json.applications | length == 2
+          - >-
+            dashboard_api_response.json.applications
+            | selectattr('available', 'equalto', true)
+            | list | length == 2
+          - >-
+            dashboard_api_response.json.nodes
+            | selectattr('cpuCapacity', 'equalto', node_cpus | string)
+            | list | length == node_count
+          - >-
+            dashboard_api_response.json.nodes
+            | selectattr('memoryCapacity', 'equalto', (node_memory_mb | string) ~ 'Mi')
+            | list | length == node_count
+        fail_msg: "Deploy both demo websites first, then verify the dashboard page, cluster overview, and app health."
+
+    - name: Print the dashboard URL and metrics availability
+      ansible.builtin.debug:
+        msg:
+          - "Dashboard URL: {{ dashboard_service_url.stdout_lines[0] }}"
+          - "Dashboard replicas: control-plane ({{ control_plane_nodes.resources[0].metadata.name }})"
+          - "Metrics available: {{ dashboard_api_response.json.metricsAvailable }}"
+          - "Metrics note: {{ dashboard_api_response.json.metricsMessage | default('') }}"

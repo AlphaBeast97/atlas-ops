@@ -1,0 +1,56 @@
+:root {
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #e7edf4;
+  background: #080f18;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-optical-sizing: auto;
+  font-weight: 400;
+
+  --surface: #0e1823;
+  --surface-raised: #121f2c;
+  --surface-hover: #172635;
+  --border: #203141;
+  --border-soft: rgba(130, 165, 190, 0.13);
+  --text: #e7edf4;
+  --muted: #8596a7;
+  --faint: #5c6e7f;
+  --teal: #4ed9bd;
+  --teal-soft: rgba(78, 217, 189, 0.11);
+  --amber: #f0b968;
+  --red: #ff777d;
+  --blue: #75b7f5;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --heading: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  min-width: 360px;
+  min-height: 100vh;
+  margin: 0;
+  background:
+    radial-gradient(ellipse at 82% -10%, rgba(32, 90, 103, 0.14), transparent 34rem),
+    #080f18;
+}
+
+button,
+input {
+  font: inherit;
+}
+
+button:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 3px;
+}
+
+::selection {
+  color: #06120f;
+  background: var(--teal);
+}
