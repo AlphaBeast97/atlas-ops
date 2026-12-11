@@ -14,6 +14,14 @@
 
 Atlas/Ops builds a small, reproducible Kubernetes environment on one machine. It uses Ansible and Kubernetes manifests to deploy two sample websites across two logical worker sites, plus a read-only dashboard for live cluster and workload health.
 
+## Project introduction
+
+**Muhammad Saad Khan** · University of Lahore · Semester 6
+
+**Degree:** Information Engineering Technology
+
+**Course:** System and Network Administration
+
 > **Scope:** this is a learning and demonstration lab, not a production multi-datacenter platform. Both logical sites share one laptop and one Kubernetes control plane. Failure tests report real request loss; they do not claim zero-downtime failover.
 
 ## What it includes
