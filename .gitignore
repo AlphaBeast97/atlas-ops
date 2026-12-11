@@ -27,3 +27,6 @@ __pycache__/
 
 # Generated backup archives can duplicate project contents or contain local data.
 atlas-lab/backups/
+
+# Local presentation source, deck, and demo runbook.
+/presentation/
