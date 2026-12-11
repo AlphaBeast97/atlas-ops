@@ -33,6 +33,21 @@ Atlas/Ops builds a small, reproducible Kubernetes environment on one machine. It
 - **Rebuildable setup:** Ansible Core, Kubernetes manifests, and project-local Python tooling managed by `uv`.
 - **Safety guards:** local Service-route validation, capped test traffic, ownership checks, and confirmation before destructive lab actions.
 
+## Technology stack
+
+| Area | Technologies | Role in Atlas/Ops |
+| --- | --- | --- |
+| Local infrastructure | Docker, Minikube, Kubernetes **v1.35.1** | Runs the three-node cluster locally with one control plane and two worker failure domains. |
+| Platform automation | Bash, Ansible Core, `kubernetes.core` **6.6.0**, YAML manifests | Adds preflight and ownership guards, then configures nodes and deploys workloads. |
+| Dashboard UI | React **19**, TypeScript **7**, Vite **8**, Nginx | Builds and serves the live operations dashboard. |
+| Dashboard API | Node.js **22**, TypeScript **7**, Node HTTP/HTTPS modules | Serves read-only cluster data by querying the Kubernetes API. |
+| Demo websites | Nginx **1.27 Alpine**, HTML, CSS, JavaScript | Hosts the two independent sample websites and their health endpoints. |
+| Metrics | Kubernetes metrics-server add-on | Supplies current CPU and memory readings to the dashboard. |
+| Resilience tests | Python **3.12+**, standard-library HTTP and concurrency modules | Generates rate-capped local traffic and measures failures, latency, and recovery. |
+| Python environment | `uv` | Keeps Python dependencies, the virtual environment, and cache project-local. |
+
+The dashboard API uses Node's built-in HTTP/HTTPS modules to read Kubernetes data; it does not use a Kubernetes client package. Versions above reflect the project configuration: some JavaScript dependencies use compatible version ranges rather than exact pins.
+
 ## Architecture
 
 ```text
